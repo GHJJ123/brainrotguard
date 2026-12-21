@@ -152,7 +152,9 @@ async def api_status(request: Request, video_id: str):
 
 
 @router.post("/api/watch-heartbeat")
-@limiter.limit("60/minute")
+# Each pause or seek costs two check-ins, a 429 counts as a failed one, and the
+# key is the client IP, which several tablets can share: room for quick seeking.
+@limiter.limit("300/minute")
 async def watch_heartbeat(request: Request, body: HeartbeatRequest):
     """Player check-in: credit server-timed watch time, return remaining budget.
 

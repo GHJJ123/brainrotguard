@@ -904,6 +904,21 @@ class TestWatchCheckIn:
         video = {"category": None, "channel_name": "New Name", "channel_id": "UCedu"}
         assert resolve_video_category(video, store=cs) == "edu"
 
+    def test_check_ins_are_limited_to_300_a_minute(self, store):
+        # Every pause or seek costs two check-ins and a 429 counts as a failed
+        # one, so a low limit shows "Connection lost" to a child seeking quickly.
+        _approved(store, "chkin00000A")
+        c = AppClient(_create_test_app(store))
+        _login(c, "1234")
+        limiter.reset()
+        limiter.enabled = True   # _reset_limiter switches it back afterwards
+        try:
+            statuses = [_check_in(c, "chkin00000A", state="paused").status_code
+                        for _ in range(301)]
+            assert statuses == [200] * 300 + [429]
+        finally:
+            limiter.reset()
+
 
 # ---------------------------------------------------------------------------
 # No-PIN mode
