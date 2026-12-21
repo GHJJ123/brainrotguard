@@ -160,6 +160,16 @@ class VideoStore:
         # Run multi-child profile migrations for existing databases
         self._migrate_profile_id()
 
+        # After the migrations: only then does every database's channels table have
+        # profile_id, and the channels rebuild drops the table's indexes. Usage
+        # totals look a watched video's channel up by id once per watch_log row
+        # (_WATCHED_CATEGORY_SQL); without this index each lookup reads the table.
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_channels_profile_channel_id "
+            "ON channels(profile_id, channel_id)"
+        )
+        self.conn.commit()
+
     _ALLOWED_TABLES = {"channels", "videos", "watch_log", "settings", "search_log", "word_filters", "profiles"}
     _ALLOWED_COLUMNS = {"channel_id", "handle", "category", "is_short", "profile_id", "avatar_icon", "avatar_color", "yt_view_count", "resume_seconds"}
 

@@ -506,3 +506,49 @@ class TestCategoryResolution:
         video_store.add_video("catres00006", "V", "EDU CHANNEL")
         video_store.record_watch_seconds("catres00006", 60)
         assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}
+
+
+def _channel_lookups(store):
+    """Query-plan lines for the `channels` lookups in the watched-category SQL."""
+    import re
+    from data.video_store import _WATCHED_CATEGORY_SQL
+    plan = store.conn.execute(
+        f"EXPLAIN QUERY PLAN SELECT {_WATCHED_CATEGORY_SQL} FROM videos v"
+    ).fetchall()
+    return [r["detail"] for r in plan
+            if re.match(r"(SCAN|SEARCH) (TABLE channels|c\b)", r["detail"])]
+
+
+def _assert_channel_id_is_searched(store):
+    lookups = _channel_lookups(store)
+    assert any("channel_id=?" in line for line in lookups), lookups
+    assert not any(line.startswith("SCAN") for line in lookups), lookups
+
+
+class TestChannelLookupIndex:
+    """Usage totals look a watched video's channel up once per watch_log row."""
+
+    def test_lookup_by_channel_id_uses_an_index(self, video_store):
+        _assert_channel_id_is_searched(video_store)
+
+    def test_index_survives_the_channels_rebuild_on_a_database_from_before_profiles(self, tmp_path):
+        import sqlite3
+        db = tmp_path / "legacy.db"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE channels (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " channel_name TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+            " status TEXT NOT NULL DEFAULT 'allowed',"
+            " added_at TEXT NOT NULL DEFAULT (datetime('now')))"
+        )
+        conn.execute("INSERT INTO channels (channel_name) VALUES ('Old Channel')")
+        conn.commit()
+        conn.close()
+        store = VideoStore(db_path=str(db))
+        try:
+            assert store.conn.execute(
+                "SELECT profile_id FROM channels WHERE channel_name = 'Old Channel'"
+            ).fetchone()[0] == "default"
+            _assert_channel_id_is_searched(store)
+        finally:
+            store.close()
