@@ -714,6 +714,160 @@ class TestWatchPage:
 
 
 # ---------------------------------------------------------------------------
+# Watch check-ins (server-side time counting)
+# ---------------------------------------------------------------------------
+
+def _approved(store, video_id, category=None):
+    cs = ChildStore(store, "default")
+    cs.add_video(video_id=video_id, title="Check-in Video",
+                 channel_name="Test Channel", duration=600)
+    cs.update_status(video_id, "approved")
+    if category:
+        cs.set_video_category(video_id, category)
+    return cs
+
+
+def _fake_clock(client, start=1000.0):
+    fake = {"now": start}
+    client.app.state.watch_clock = lambda: fake["now"]
+    return fake
+
+
+def _check_in(client, video_id, state="playing", **extra):
+    return client.post("/api/watch-heartbeat",
+                       json={"video_id": video_id, "state": state, **extra})
+
+
+class TestWatchCheckIn:
+    def test_elapsed_time_is_credited_without_loading_the_page(self, auth_client, store):
+        cs = _approved(store, "chkin00000A")
+        cs.set_setting("daily_limit_minutes", "5")
+        clock = _fake_clock(auth_client)
+        first = _check_in(auth_client, "chkin00000A")
+        assert first.status_code == 200
+        assert first.json() == {"remaining": 300}
+        clock["now"] += 15
+        assert _check_in(auth_client, "chkin00000A").json() == {"remaining": 285}
+        assert cs.get_video_watch_minutes("chkin00000A") == 0.25
+
+    def test_second_tab_does_not_stop_counting_the_first(self, auth_client, store):
+        cs = _approved(store, "chkin00000A")
+        _approved(store, "chkin00000B")
+        clock = _fake_clock(auth_client)
+        assert auth_client.get("/watch/chkin00000A").status_code == 200
+        assert _check_in(auth_client, "chkin00000A").status_code == 200
+        assert auth_client.get("/watch/chkin00000B").status_code == 200
+        clock["now"] += 15
+        assert _check_in(auth_client, "chkin00000A").status_code == 200
+        assert cs.get_video_watch_minutes("chkin00000A") == 0.25
+
+    def test_client_supplied_seconds_are_ignored(self, auth_client, store):
+        cs = _approved(store, "chkin00000A")
+        clock = _fake_clock(auth_client)
+        _check_in(auth_client, "chkin00000A", seconds=9999)
+        clock["now"] += 15
+        _check_in(auth_client, "chkin00000A", seconds=9999)
+        assert cs.get_video_watch_minutes("chkin00000A") == 0.25
+
+    def test_no_limit_is_still_counted(self, auth_client, store):
+        cs = _approved(store, "chkin00000A")
+        clock = _fake_clock(auth_client)
+        _check_in(auth_client, "chkin00000A")
+        clock["now"] += 15
+        assert _check_in(auth_client, "chkin00000A").json() == {"remaining": -1}
+        assert cs.get_video_watch_minutes("chkin00000A") == 0.25
+
+    def test_unlimited_category_is_counted_beside_a_limited_one(self, auth_client, store):
+        edu = _approved(store, "chkin00000E", category="edu")
+        _approved(store, "chkin00000F")
+        edu.set_setting("fun_limit_minutes", "5")
+        clock = _fake_clock(auth_client)
+        _check_in(auth_client, "chkin00000E")
+        _check_in(auth_client, "chkin00000F")
+        clock["now"] += 15
+        assert _check_in(auth_client, "chkin00000E").json() == {"remaining": -1}
+        assert _check_in(auth_client, "chkin00000F").json() == {"remaining": 285}
+        assert edu.get_video_watch_minutes("chkin00000E") == 0.25
+
+    def test_limit_reached_returns_zero_and_notifies(self, auth_client, store):
+        cs = _approved(store, "chkin00000A")
+        cs.set_setting("daily_limit_minutes", "1")
+        clock = _fake_clock(auth_client)
+        _check_in(auth_client, "chkin00000A")
+        clock["now"] += 30
+        assert _check_in(auth_client, "chkin00000A").json() == {"remaining": 30}
+        clock["now"] += 30
+        resp = _check_in(auth_client, "chkin00000A")
+        assert resp.status_code == 200
+        assert resp.json() == {"remaining": 0}
+        auth_client.app.state.time_limit_notify_cb.assert_awaited()
+
+    def test_schedule_closing_credits_then_refuses(self, auth_client, store, monkeypatch):
+        cs = _approved(store, "chkin00000A")
+        clock = _fake_clock(auth_client)
+        assert _check_in(auth_client, "chkin00000A").status_code == 200
+        monkeypatch.setattr(
+            "web.routers.watch.get_schedule_info",
+            lambda **kw: {"allowed": False, "unlock_time": "", "start": "", "end": ""},
+        )
+        clock["now"] += 15
+        resp = _check_in(auth_client, "chkin00000A")
+        assert resp.status_code == 403
+        assert resp.json() == {"error": "outside_schedule"}
+        assert cs.get_video_watch_minutes("chkin00000A") == 0.25
+
+    def test_unapproved_video_is_refused_and_not_tracked(self, auth_client, store):
+        cs = ChildStore(store, "default")
+        cs.add_video(video_id="chkin00000P", title="Pending",
+                     channel_name="Test Channel", duration=600)
+        resp = _check_in(auth_client, "chkin00000P")
+        assert resp.status_code == 400
+        assert resp.json() == {"error": "not_approved"}
+        assert len(auth_client.app.state.watch_meter) == 0
+
+    def test_profile_mismatch_is_refused_and_credits_nothing(self, auth_client, store):
+        cs = _approved(store, "chkin00000A")
+        clock = _fake_clock(auth_client)
+        assert _check_in(auth_client, "chkin00000A", profile_id="default").status_code == 200
+        clock["now"] += 15
+        resp = _check_in(auth_client, "chkin00000A", profile_id="someone-else")
+        assert resp.status_code == 403
+        assert resp.json() == {"error": "profile_changed"}
+        assert cs.get_video_watch_minutes("chkin00000A") == 0
+
+    def test_paused_gap_is_not_credited(self, auth_client, store):
+        cs = _approved(store, "chkin00000A")
+        clock = _fake_clock(auth_client)
+        _check_in(auth_client, "chkin00000A")
+        clock["now"] += 15
+        _check_in(auth_client, "chkin00000A", state="paused")
+        clock["now"] += 30
+        _check_in(auth_client, "chkin00000A")
+        assert cs.get_video_watch_minutes("chkin00000A") == 0.25
+        clock["now"] += 15
+        _check_in(auth_client, "chkin00000A", state="ended")
+        assert cs.get_video_watch_minutes("chkin00000A") == 0.5
+
+    def test_check_in_without_position_keeps_saved_position(self, auth_client, store):
+        cs = _approved(store, "chkin00000A")
+        cs.update_playback_position("chkin00000A", 90)
+        assert _check_in(auth_client, "chkin00000A").status_code == 200
+        assert cs.get_video("chkin00000A")["resume_seconds"] == 90
+
+    def test_unknown_state_is_rejected_and_not_tracked(self, auth_client, store):
+        _approved(store, "chkin00000A")
+        resp = _check_in(auth_client, "chkin00000A", state="buffering")
+        assert resp.status_code == 422
+        assert len(auth_client.app.state.watch_meter) == 0
+
+    def test_logged_out_check_in_gets_json_401(self, client, store):
+        _approved(store, "chkin00000A")
+        resp = _check_in(client, "chkin00000A")
+        assert resp.status_code == 401
+        assert resp.json() == {"error": "unauthorized"}
+
+
+# ---------------------------------------------------------------------------
 # No-PIN mode
 # ---------------------------------------------------------------------------
 

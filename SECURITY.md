@@ -49,7 +49,7 @@ BrainRotGuard is designed as a self-hosted, single-family application. Key secur
 - **Input validation** — video IDs, search queries, and URLs validated at entry points
 - **SSRF prevention** — thumbnail URLs restricted to YouTube CDN allowlist
 - **yt-dlp sandboxing** — no JS runtimes, no remote components, timeout-bounded
-- **Session-bound playback** — heartbeats only accepted for the video loaded in the current session
+- **Server-timed playback** — watch time is measured by the server between player check-ins; the browser cannot report a number of its own, and the player pauses when check-ins fail
 - **Security headers** — CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy
 - **Non-root container** — Docker runs as `appuser`
 

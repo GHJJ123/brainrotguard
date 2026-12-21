@@ -1,7 +1,5 @@
 """Watch, pending, status polling, and heartbeat routes."""
 
-import time
-
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
@@ -9,7 +7,6 @@ from web.shared import templates, limiter
 from web.deps import get_child_store, get_extractor
 from web.helpers import (
     VIDEO_ID_RE, HeartbeatRequest,
-    _HEARTBEAT_MIN_INTERVAL, _HEARTBEAT_EVICT_AGE,
     base_ctx, resolve_video_category,
     get_time_limit_info, get_category_time_info,
     get_schedule_info, get_next_start_time,
@@ -124,7 +121,6 @@ async def watch_video(request: Request, video_id: str):
         })
 
     cs.record_view(video_id)
-    request.session["watching"] = video_id
 
     return templates.TemplateResponse(request, "watch.html", {
         **base,
@@ -156,53 +152,45 @@ async def api_status(request: Request, video_id: str):
 
 
 @router.post("/api/watch-heartbeat")
-@limiter.limit("30/minute")
+@limiter.limit("60/minute")
 async def watch_heartbeat(request: Request, body: HeartbeatRequest):
-    """Log playback seconds and return remaining budget."""
+    """Player check-in: credit server-timed watch time, return remaining budget.
+
+    The page reports only its state (playing / paused / ended). Time is
+    measured by the server's clock between check-ins (see WatchMeter); no
+    number supplied by the browser is added to the watch log.
+    """
     vid = body.video_id
-    seconds = min(max(body.seconds, 0), 60)  # clamp 0-60
 
     if not VIDEO_ID_RE.match(vid):
         return JSONResponse({"error": "invalid"}, status_code=400)
 
-    # Verify heartbeat matches the video currently being watched in this session
-    if request.session.get("watching") != vid:
-        return JSONResponse({"error": "not_watching"}, status_code=400)
-
-    # Verify the video exists and is approved before accepting heartbeat
     state = request.app.state
     wl_cfg = state.wl_config
     cs = get_child_store(request)
+    profile_id = cs.profile_id
+
+    # The session cookie is shared across tabs: a profile switch in another tab
+    # must not bill this tab's viewing to the other child.
+    if body.profile_id is not None and body.profile_id != profile_id:
+        return JSONResponse({"error": "profile_changed"}, status_code=403)
+
     video = cs.get_video(vid)
     if not video or video["status"] != "approved":
         return JSONResponse({"error": "not_approved"}, status_code=400)
 
-    # Check schedule window
+    credit = state.watch_meter.check_in(
+        profile_id, vid, playing=(body.state == "playing"), now=state.watch_clock(),
+    )
+    if credit > 0:
+        cs.record_watch_seconds(vid, credit)
+    if body.position_seconds is not None:
+        cs.update_playback_position(vid, body.position_seconds)
+
+    # Schedule check comes after crediting so time watched up to the cutoff counts.
     schedule_info = get_schedule_info(store=cs, wl_cfg=wl_cfg)
     if schedule_info and not schedule_info["allowed"]:
         return JSONResponse({"error": "outside_schedule"}, status_code=403)
-
-    # Clamp seconds to 0 if heartbeat arrives faster than expected interval
-    now = time.monotonic()
-    last_hb = state.last_heartbeat
-    profile_id = cs.profile_id
-    hb_key = (vid, profile_id)
-    last = last_hb.get(hb_key, 0.0)
-    if last and (now - last) < _HEARTBEAT_MIN_INTERVAL:
-        seconds = 0
-    last_hb[hb_key] = now
-
-    # Periodic cleanup: evict stale entries to prevent unbounded growth
-    if now - state.heartbeat_last_cleanup > _HEARTBEAT_EVICT_AGE:
-        state.heartbeat_last_cleanup = now
-        stale = [k for k, t in last_hb.items() if now - t > _HEARTBEAT_EVICT_AGE]
-        for k in stale:
-            del last_hb[k]
-
-    if seconds > 0:
-        cs.record_watch_seconds(vid, seconds)
-    if body.position_seconds is not None:
-        cs.update_playback_position(vid, body.position_seconds)
 
     # Per-category time limit check
     video_cat = resolve_video_category(video, store=cs) if video else "fun"

@@ -1,6 +1,6 @@
 """Shared constants, models, and helper functions used across web routers."""
 
-from typing import Optional
+from typing import Literal, Optional
 import re
 import secrets
 
@@ -39,15 +39,14 @@ _ERROR_MESSAGES = {
     "fetch_failed": "Couldn't load video info \u2014 it may be private, age-restricted, or region-locked.",
 }
 
-# Heartbeat dedup
-_HEARTBEAT_MIN_INTERVAL = 8    # seconds (must be < client heartbeat interval)
-_HEARTBEAT_EVICT_AGE = 120     # evict entries older than this (seconds)
-
 
 class HeartbeatRequest(BaseModel):
+    # Unknown fields (such as ``seconds`` from pages opened before server-side
+    # counting) are ignored, so those pages keep working. Do not forbid extras.
     video_id: str
-    seconds: int
+    state: Literal["playing", "paused", "ended"] = "playing"
     position_seconds: Optional[int] = Field(None, ge=0, le=86400)
+    profile_id: Optional[str] = Field(None, max_length=64)
 
 
 # ---------------------------------------------------------------------------
