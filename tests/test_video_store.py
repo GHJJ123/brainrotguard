@@ -507,6 +507,22 @@ class TestCategoryResolution:
         video_store.record_watch_seconds("catres00006", 60)
         assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}
 
+    def test_rows_sharing_a_channel_id_resolve_to_the_first_added_in_any_scan_order(self, video_store):
+        # Two rows can share a channel_id, e.g. a channel re-added under its new
+        # name after a rename. The limit check and the totals must pick the same
+        # row however SQLite reads them; reverse_unordered_selects flips the order
+        # of any query that does not fix one.
+        video_store.add_channel("Old Name", "allowed", channel_id="UCdup", category="edu")
+        video_store.add_channel("New Name", "allowed", channel_id="UCdup", category="fun")
+        video_store.add_video("catres00007", "V", "Newer Name", channel_id="UCdup")
+        video_store.record_watch_seconds("catres00007", 60)
+        for reverse in ("OFF", "ON"):
+            video_store.conn.execute(f"PRAGMA reverse_unordered_selects = {reverse}")
+            assert video_store.get_channel_category("Newer Name", channel_id="UCdup") == "edu", reverse
+            assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}, reverse
+            rows = video_store.get_daily_watch_breakdown(self._today())
+            assert [r["category"] for r in rows] == ["edu"], reverse
+
 
 def _channel_lookups(store):
     """Query-plan lines for the `channels` lookups in the watched-category SQL."""

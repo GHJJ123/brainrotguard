@@ -18,18 +18,20 @@ logger = logging.getLogger(__name__)
 # A watched video's category, for usage totals: the video's own category, else
 # the category of the profile's channel row with the same channel_id, else of the
 # row with the same name (case-insensitive). NULL or '' counts as absent at every
-# step. Each lookup is LIMIT 1, so a video never matches two rows and is never
-# counted twice. Same rule as get_channel_category and resolve_video_category.
+# step. Each lookup takes one row, the first added (ORDER BY c.id), so a video
+# is never counted twice, and when two rows share a channel_id every caller
+# picks the same one. Same rule as get_channel_category and
+# resolve_video_category.
 _WATCHED_CATEGORY_SQL = (
     "COALESCE("
     " NULLIF(v.category, ''),"
     " (SELECT c.category FROM channels c WHERE c.profile_id = v.profile_id"
     "   AND v.channel_id IS NOT NULL AND v.channel_id != ''"
     "   AND c.channel_id = v.channel_id"
-    "   AND c.category IS NOT NULL AND c.category != '' LIMIT 1),"
+    "   AND c.category IS NOT NULL AND c.category != '' ORDER BY c.id LIMIT 1),"
     " (SELECT c.category FROM channels c WHERE c.profile_id = v.profile_id"
     "   AND c.channel_name = v.channel_name COLLATE NOCASE"
-    "   AND c.category IS NOT NULL AND c.category != '' LIMIT 1))"
+    "   AND c.category IS NOT NULL AND c.category != '' ORDER BY c.id LIMIT 1))"
 )
 
 
@@ -809,20 +811,22 @@ class VideoStore:
         """Get a channel's assigned category for a profile.
 
         Matches the channel row by channel_id first (when one is given), then by
-        name, ignoring case; a row with no category is skipped at each step.
+        name, ignoring case; a row with no category is skipped at each step, and
+        of several matching rows the first added wins (as in _WATCHED_CATEGORY_SQL).
         """
         with self._lock:
             if channel_id:
                 row = self.conn.execute(
                     "SELECT category FROM channels WHERE channel_id = ? AND profile_id = ? "
-                    "AND category IS NOT NULL AND category != '' LIMIT 1",
+                    "AND category IS NOT NULL AND category != '' ORDER BY id LIMIT 1",
                     (channel_id, profile_id),
                 ).fetchone()
                 if row:
                     return row[0]
             row = self.conn.execute(
                 "SELECT category FROM channels WHERE channel_name = ? COLLATE NOCASE "
-                "AND profile_id = ? AND category IS NOT NULL AND category != '' LIMIT 1",
+                "AND profile_id = ? AND category IS NOT NULL AND category != '' "
+                "ORDER BY id LIMIT 1",
                 (channel_name, profile_id),
             ).fetchone()
             return row[0] if row else None
