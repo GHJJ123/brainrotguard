@@ -448,3 +448,61 @@ class TestVideoStoreClose:
     def test_close(self, tmp_path):
         store = VideoStore(db_path=str(tmp_path / "close_test.db"))
         store.close()  # Should not raise
+
+
+class TestCategoryResolution:
+    def _today(self):
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def test_usage_follows_channel_matched_by_name_when_row_has_no_id(self, video_store):
+        video_store.add_channel("Edu Channel", "allowed", category="edu")
+        video_store.add_video("catres00001", "V", "Edu Channel", channel_id="UCedu")
+        video_store.record_watch_seconds("catres00001", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}
+
+    def test_usage_follows_channel_matched_by_id_when_name_differs(self, video_store):
+        video_store.add_channel("Old Name", "allowed", channel_id="UCedu", category="edu")
+        video_store.add_video("catres00002", "V", "New Name", channel_id="UCedu")
+        video_store.record_watch_seconds("catres00002", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}
+
+    def test_video_category_beats_channel_category(self, video_store):
+        video_store.add_channel("Edu Channel", "allowed", channel_id="UCedu", category="edu")
+        video_store.add_video("catres00003", "V", "Edu Channel", channel_id="UCedu")
+        video_store.set_video_category("catres00003", "fun")
+        video_store.record_watch_seconds("catres00003", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"fun": 1.0}
+
+    def test_id_match_beats_name_match_and_time_is_counted_once(self, video_store):
+        video_store.add_channel("Shared Name", "allowed", category="edu")
+        video_store.add_channel("Other Row", "allowed", channel_id="UCfun", category="fun")
+        video_store.add_video("catres00004", "V", "Shared Name", channel_id="UCfun")
+        video_store.record_watch_seconds("catres00004", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"fun": 1.0}
+
+    def test_no_channel_row_leaves_category_unset(self, video_store):
+        video_store.add_video("catres00005", "V", "Nobody")
+        video_store.record_watch_seconds("catres00005", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {None: 1.0}
+
+    def test_breakdown_uses_the_same_rule(self, video_store):
+        video_store.add_channel("Edu Channel", "allowed", category="edu")
+        video_store.add_video("catres00001", "V", "Edu Channel", channel_id="UCedu")
+        video_store.record_watch_seconds("catres00001", 60)
+        rows = video_store.get_daily_watch_breakdown(self._today())
+        assert [(r["video_id"], r["category"]) for r in rows] == [("catres00001", "edu")]
+
+    def test_get_channel_category_by_id_then_name(self, video_store):
+        video_store.add_channel("Old Name", "allowed", channel_id="UCedu", category="edu")
+        video_store.add_channel("Named", "allowed", category="fun")
+        assert video_store.get_channel_category("New Name", channel_id="UCedu") == "edu"
+        assert video_store.get_channel_category("Named", channel_id="UCnone") == "fun"
+        assert video_store.get_channel_category("Nobody", channel_id="UCnone") is None
+        assert video_store.get_channel_category("Named") == "fun"
+
+    def test_name_match_ignores_case(self, video_store):
+        video_store.add_channel("Edu Channel", "allowed", category="edu")
+        video_store.add_video("catres00006", "V", "EDU CHANNEL")
+        video_store.record_watch_seconds("catres00006", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}

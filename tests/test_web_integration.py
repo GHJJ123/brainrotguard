@@ -883,6 +883,27 @@ class TestWatchCheckIn:
         assert "unconfirmedMs" in resp.text
         assert "playingSince" not in resp.text
 
+    def test_unlimited_edu_from_a_name_only_channel_does_not_drain_fun(self, auth_client, store):
+        cs = ChildStore(store, "default")
+        cs.add_channel("Edu Channel", "allowed", category="edu")   # no channel_id yet
+        cs.add_video(video_id="chkin00000N", title="Edu", channel_name="Edu Channel",
+                     duration=600, channel_id="UCedu")
+        cs.update_status("chkin00000N", "approved")
+        _approved(store, "chkin00000F")
+        cs.set_setting("fun_limit_minutes", "5")
+        clock = _fake_clock(auth_client)
+        _check_in(auth_client, "chkin00000N")
+        clock["now"] += 30
+        assert _check_in(auth_client, "chkin00000N").json() == {"remaining": -1}
+        assert _check_in(auth_client, "chkin00000F").json() == {"remaining": 300}
+
+    def test_resolve_video_category_matches_channel_by_id(self, store):
+        from web.helpers import resolve_video_category
+        cs = ChildStore(store, "default")
+        cs.add_channel("Old Name", "allowed", channel_id="UCedu", category="edu")
+        video = {"category": None, "channel_name": "New Name", "channel_id": "UCedu"}
+        assert resolve_video_category(video, store=cs) == "edu"
+
 
 # ---------------------------------------------------------------------------
 # No-PIN mode

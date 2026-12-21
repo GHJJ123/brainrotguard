@@ -125,8 +125,9 @@ class ChildStore:
     def set_channel_videos_category(self, channel_name, category, channel_id=""):
         return self._store.set_channel_videos_category(channel_name, category, channel_id, profile_id=self.profile_id)
 
-    def get_channel_category(self, channel_name):
-        return self._store.get_channel_category(channel_name, profile_id=self.profile_id)
+    def get_channel_category(self, channel_name, channel_id=""):
+        return self._store.get_channel_category(channel_name, profile_id=self.profile_id,
+                                                channel_id=channel_id)
 
     def add_channel(self, name, status, **kw):
         return self._store.add_channel(name, status, profile_id=self.profile_id, **kw)

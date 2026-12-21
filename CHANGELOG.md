@@ -6,6 +6,7 @@
 - Opening a second video in another tab no longer switches off counting for the first. Each open player is counted on its own.
 - Videos with no time limit (an unlimited category, or no limits set) are now counted, and they now stop when the schedule closes or the parent revokes them.
 - Pausing no longer erases watched seconds. A report less than 8 seconds after the previous one used to be credited as 0.
+- A video with no category of its own is now counted in the same category whose limit applies to it. The limit looked its channel up by name, but the daily totals matched channels only by ID, so a video from a channel added before its ID was known could play as educational while its time came out of the entertainment budget.
 
 **Changed**
 - If the tablet cannot reach BrainRotGuard for 25 seconds, the video pauses under a "Connection lost" cover and carries on by itself when the connection is back.

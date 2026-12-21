@@ -202,13 +202,18 @@ def get_time_limit_info(store, wl_cfg) -> dict | None:
 
 
 def resolve_video_category(video: dict, store=None) -> str:
-    """Resolve effective category: video override > channel default > fun."""
+    """Resolve effective category: video override > channel default > fun.
+
+    The channel is matched by channel_id first, then by name, the same rule the
+    usage totals use (data/video_store.py, _WATCHED_CATEGORY_SQL).
+    """
     cat = video.get("category")
     if cat:
         return cat
-    channel_name = video.get("channel_name", "")
-    if channel_name and store:
-        ch_cat = store.get_channel_category(channel_name)
+    channel_name = video.get("channel_name") or ""
+    channel_id = video.get("channel_id") or ""
+    if (channel_name or channel_id) and store:
+        ch_cat = store.get_channel_category(channel_name, channel_id=channel_id)
         if ch_cat:
             return ch_cat
     return "fun"
