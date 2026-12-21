@@ -324,12 +324,17 @@ function onPlayerStateChange(event) {
         if (!endCheckInterval) {
             endCheckInterval = setInterval(checkNearEnd, 1000);
         }
+        // A2: stretches shorter than a tick never reach tick(), so check here
+        // too: no playing on once 25 s of play are unconfirmed.
+        if (unconfirmedMs > WATCHDOG_MS) beginReconnect();
         return;
     }
 
     // R3: leaving PLAYING sends one check-in; transitions between two
     // non-playing states (e.g. PAUSED -> BUFFERING) send nothing.
     var wasPlayingBefore = isPlaying;
+    // A2: count the play since the last tick, which stopping would otherwise lose.
+    if (wasPlayingBefore && !reconnecting && !stopped) creditPlayingTime();
     isPlaying = false;
     stopCheckIns();
     if (wasPlayingBefore) {
@@ -555,15 +560,22 @@ function onCheckInAccepted(data) {
     if (reconnecting) endReconnect();
 }
 
+// A2: adds the play since the last tick, or since playing began, to
+// unconfirmedMs. One call adds at most TICK_CREDIT_CAP_MS: time the page was
+// frozen is not play.
+function creditPlayingTime() {
+    var now = nowMs();
+    unconfirmedMs += Math.min(Math.max(now - lastTickAt, 0), TICK_CREDIT_CAP_MS);
+    lastTickAt = now;
+}
+
 // R11, and R12 as amended (A2): the watchdog counts playing time not yet
 // confirmed by an accepted check-in. Pausing, playing, seeking or buffering
 // does not reset it, so they cannot buy a fresh 25 seconds during an outage.
 // Runs every second while playing.
 function tick() {
     if (stopped || reconnecting || !isPlaying) return;
-    var now = nowMs();
-    unconfirmedMs += Math.min(Math.max(now - lastTickAt, 0), TICK_CREDIT_CAP_MS);
-    lastTickAt = now;
+    creditPlayingTime();
     if (hasTimeLimit) {
         remainingSeconds--;
         updateTimeDisplay();
