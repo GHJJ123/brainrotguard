@@ -97,6 +97,7 @@ var CHECKIN_INTERVAL_MS = 10000;  // cadence while playing
 var CHECKIN_TIMEOUT_MS = 8000;    // abort a hung check-in so it counts as a failure
 var WATCHDOG_MS = 25000;          // pause if no check-in accepted for this long while playing
 var RETRY_INTERVAL_MS = 5000;     // cadence while the "Connection lost" cover is up
+var MAX_POSITION_SECONDS = 86400; // server's limit for position_seconds
 var lastAcceptedAt = 0;           // nowMs() of the last accepted check-in
 var playingSince = 0;             // nowMs() when this stretch of playing began
 var reconnecting = false;
@@ -454,11 +455,12 @@ function stopCheckIns() {
 }
 
 // R1: {video_id, state, profile_id, position_seconds}. The position is left
-// out under 1 s so the first check-in of a play does not reset it to 0.
+// out under 1 s so the first check-in of a play does not reset it to 0, and
+// above the server's limit (long live streams), which it would reject.
 function checkInBody(state) {
     var body = {video_id: videoId, state: state, profile_id: profileId};
     var position = Math.floor(getCurrentPlaybackSeconds());
-    if (position >= 1) body.position_seconds = position;
+    if (position >= 1 && position <= MAX_POSITION_SECONDS) body.position_seconds = position;
     return JSON.stringify(body);
 }
 
@@ -571,10 +573,26 @@ function showReconnectCover(show) {
     if (cover) cover.style.display = show ? 'flex' : 'none';
 }
 
+// The cover sits outside the video wrapper, so fullscreen (native or the
+// fallback) would hide it and leave only a play button that does nothing.
+function leaveFullscreen() {
+    if (getFullscreenElement()) {
+        var exit = document.exitFullscreen || document.webkitExitFullscreen;
+        if (exit) {
+            try {
+                var result = exit.call(document);
+                if (result && typeof result.catch === 'function') result.catch(function() {});
+            } catch (e) {}
+        }
+    }
+    if (fallbackFullscreenActive) exitFallbackFullscreen();
+}
+
 // R12: pause under the "Connection lost" cover and keep checking in.
 function beginReconnect() {
     if (reconnecting || stopped) return;
     reconnecting = true;
+    leaveFullscreen();
     showReconnectCover(true);
     if (player && player.pauseVideo) player.pauseVideo();
     if (!retryInterval) {
