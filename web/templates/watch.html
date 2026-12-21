@@ -52,6 +52,7 @@
 <div class="time-critical" id="time-critical" style="display:none;">
     {{ t("Less than 1 minute remaining!") }}
 </div>
+{% endif %}
 <div class="time-overlay" id="time-overlay" style="display:none;">
     <div class="time-overlay-content">
         <div class="timesup-icon">&#x23F0;</div>
@@ -59,7 +60,12 @@
         <p>{{ t("Redirecting to home...") }}</p>
     </div>
 </div>
-{% endif %}
+<div class="time-overlay" id="reconnect-overlay" style="display:none;">
+    <div class="time-overlay-content">
+        <h2>{{ t("Connection lost") }}</h2>
+        <p>{{ t("The video will continue when the connection is back.") }}</p>
+    </div>
+</div>
 
 <script>
 var tag = document.createElement('script');
@@ -69,14 +75,9 @@ firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
 
 var player;
 var isPlaying = false;
-var playSeconds = 0;
-var heartbeatInterval = null;
-// NOTE: remainingSeconds is client-side and can be manipulated via DevTools.
-// The server heartbeat response is the authority and corrects this value every 15s.
 var remainingSeconds = {{ time_info.remaining_sec if time_info else -1 }};
 var hasTimeLimit = {{ 'true' if time_info else 'false' }};
 var videoId = {{ video.video_id | tojson }};
-var countdownInterval = null;
 var videoFinishedText = {{ t("Video finished") | tojson }};
 var backToLibraryText = {{ t("Back to Library") | tojson }};
 var remainingTodayText = {{ t("{remaining} min remaining today", remaining="__REMAINING__") | tojson }};
@@ -88,7 +89,21 @@ var playbackStorageKey = 'brg-watch-position:' + profileId + ':' + videoId;
 var positionSaveInterval = null;
 var restoredPlayback = false;
 var autoplayPending = true;
-var exitFlushSent = false;
+
+// Watch time is measured by the server between check-ins; the page reports
+// only its state (playing / paused / ended). remainingSeconds above is for
+// display only: every accepted check-in replaces it with the server's number.
+var CHECKIN_INTERVAL_MS = 10000;  // cadence while playing
+var CHECKIN_TIMEOUT_MS = 8000;    // abort a hung check-in so it counts as a failure
+var WATCHDOG_MS = 25000;          // pause if no check-in accepted for this long while playing
+var RETRY_INTERVAL_MS = 5000;     // cadence while the "Connection lost" cover is up
+var lastAcceptedAt = 0;           // nowMs() of the last accepted check-in
+var playingSince = 0;             // nowMs() when this stretch of playing began
+var reconnecting = false;
+var stopped = false;              // set by timesUp() / stopAndLeave(): no more check-ins
+var checkinInterval = null;
+var tickInterval = null;
+var retryInterval = null;
 
 function loadPlaybackPosition() {
     try {
@@ -154,7 +169,6 @@ function isPageActive() {
 function attemptAutoplayIfActive() {
     if (!autoplayPending || !player || !player.playVideo) return;
     if (!isPageActive()) return;
-    exitFlushSent = false;
     autoplayPending = false;
     player.playVideo();
 }
@@ -286,56 +300,55 @@ var endCheckInterval = null;
 
 function onPlayerStateChange(event) {
     if (event.data === YT.PlayerState.PLAYING) {
+        if (reconnecting || stopped) {
+            // R13: no playing under the "Connection lost" cover (the child can
+            // tap play on the pause overlay), nor after the page has stopped.
+            if (player && player.pauseVideo) player.pauseVideo();
+            return;
+        }
+        var wasPlaying = isPlaying;
         isPlaying = true;
-        exitFlushSent = false;
         autoplayPending = false;
         hidePauseOverlay();
         restorePlaybackPosition();
         startPositionSaving();
-        if (!heartbeatInterval) {
-            heartbeatInterval = setInterval(sendHeartbeat, 10000);
+        if (!wasPlaying) {
+            // R2: check in at once, then every CHECKIN_INTERVAL_MS.
+            playingSince = nowMs();
+            checkIn('playing');
         }
-        if (hasTimeLimit && !countdownInterval) {
-            countdownInterval = setInterval(tickCountdown, 1000);
-        }
+        startCheckIns();
         if (!endCheckInterval) {
             endCheckInterval = setInterval(checkNearEnd, 1000);
         }
-    } else if (event.data === YT.PlayerState.ENDED) {
-        isPlaying = false;
+        return;
+    }
+
+    // R3: leaving PLAYING sends one check-in; transitions between two
+    // non-playing states (e.g. PAUSED -> BUFFERING) send nothing.
+    var wasPlayingBefore = isPlaying;
+    isPlaying = false;
+    stopCheckIns();
+    if (wasPlayingBefore) {
+        checkIn(event.data === YT.PlayerState.ENDED ? 'ended' : 'paused');
+    }
+
+    if (event.data === YT.PlayerState.ENDED) {
         hidePauseOverlay();
         stopPositionSaving();
         clearPlaybackPosition();
-        if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null; }
         if (endCheckInterval) { clearInterval(endCheckInterval); endCheckInterval = null; }
-        if (playSeconds > 0) { sendHeartbeat(); }
         showEndOverlay();
     } else if (event.data === YT.PlayerState.PAUSED) {
-        isPlaying = false;
         showPauseOverlay();
         stopPositionSaving();
         savePlaybackPosition();
-        if (countdownInterval) {
-            clearInterval(countdownInterval);
-            countdownInterval = null;
-        }
-        if (playSeconds > 0) {
-            sendHeartbeat();
-        }
     } else {
-        isPlaying = false;
         stopPositionSaving();
         savePlaybackPosition();
-        if (countdownInterval) {
-            clearInterval(countdownInterval);
-            countdownInterval = null;
-        }
         if (endCheckInterval) {
             clearInterval(endCheckInterval);
             endCheckInterval = null;
-        }
-        if (playSeconds > 0) {
-            sendHeartbeat();
         }
     }
 }
@@ -419,15 +432,182 @@ function showEndOverlay() {
     if (wrapper) { wrapper.style.position = 'relative'; wrapper.appendChild(overlay); }
 }
 
-function tickCountdown() {
-    if (!isPlaying || !hasTimeLimit) return;
-    remainingSeconds--;
-    playSeconds++;
-    updateTimeDisplay();
-
-    if (remainingSeconds <= 0) {
-        timesUp();
+function nowMs() {
+    if (window.performance && typeof window.performance.now === 'function') {
+        return window.performance.now();
     }
+    return Date.now();
+}
+
+function startCheckIns() {
+    if (!checkinInterval) {
+        checkinInterval = setInterval(function() { checkIn('playing'); }, CHECKIN_INTERVAL_MS);
+    }
+    if (!tickInterval) {
+        tickInterval = setInterval(tick, 1000);
+    }
+}
+
+function stopCheckIns() {
+    if (checkinInterval) { clearInterval(checkinInterval); checkinInterval = null; }
+    if (tickInterval) { clearInterval(tickInterval); tickInterval = null; }
+}
+
+// R1: {video_id, state, profile_id, position_seconds}. The position is left
+// out under 1 s so the first check-in of a play does not reset it to 0.
+function checkInBody(state) {
+    var body = {video_id: videoId, state: state, profile_id: profileId};
+    var position = Math.floor(getCurrentPlaybackSeconds());
+    if (position >= 1) body.position_seconds = position;
+    return JSON.stringify(body);
+}
+
+// R6-R10. Only a 200 carrying the server's {remaining: <number>} is accepted;
+// network errors, timeouts, 429 and 5xx do nothing and the watchdog decides.
+function checkIn(state) {
+    if (stopped) return;
+    var timer = null;
+    var options = {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: checkInBody(state)
+    };
+    if (typeof window.AbortController === 'function') {
+        var controller = new window.AbortController();
+        options.signal = controller.signal;
+        timer = setTimeout(function() { controller.abort(); }, CHECKIN_TIMEOUT_MS);
+    }
+    function readJson(r) {
+        return r.json().then(null, function() { return null; });
+    }
+    fetch('/api/watch-heartbeat', options).then(function(r) {
+        if (stopped) return null;
+        if (r.status === 200) {
+            return readJson(r).then(function(data) {
+                if (stopped) return;
+                if (data && typeof data.remaining === 'number') onCheckInAccepted(data);
+            });
+        }
+        if (r.status === 401) {
+            stopAndLeave('/login');
+            return null;
+        }
+        if (r.status === 403) {
+            return readJson(r).then(function(data) {
+                if (stopped) return;
+                if (data && data.error === 'outside_schedule') timesUp();
+                else stopAndLeave('/');
+            });
+        }
+        if (r.status >= 400 && r.status < 500 && r.status !== 429) {
+            stopAndLeave('/');
+        }
+        return null;
+    }).then(function() {
+        if (timer) clearTimeout(timer);
+    }, function() {
+        if (timer) clearTimeout(timer);
+    });
+}
+
+// R4, R5: fire-and-forget check-in that survives the page going away.
+function beaconCheckIn(state) {
+    if (stopped) return;
+    var payload = checkInBody(state);
+    if (navigator.sendBeacon) {
+        try {
+            var blob = new Blob([payload], {type: 'application/json'});
+            if (navigator.sendBeacon('/api/watch-heartbeat', blob)) {
+                return;
+            }
+        } catch (e) {}
+    }
+    try {
+        fetch('/api/watch-heartbeat', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: payload,
+            keepalive: true
+        }).catch(function() {});
+    } catch (e) {}
+}
+
+// R7, R14.
+function onCheckInAccepted(data) {
+    lastAcceptedAt = nowMs();
+    if (data.remaining >= 0) {
+        hasTimeLimit = true;
+        remainingSeconds = data.remaining;
+        updateTimeDisplay();
+        if (remainingSeconds <= 0) {
+            timesUp();
+            return;
+        }
+    } else {
+        // -1: no limit applies now (e.g. the parent removed it mid-video).
+        hasTimeLimit = false;
+    }
+    if (reconnecting) endReconnect();
+}
+
+// R11, R12. Runs every second while playing.
+function tick() {
+    if (stopped || reconnecting || !isPlaying) return;
+    if (hasTimeLimit) {
+        remainingSeconds--;
+        updateTimeDisplay();
+        if (remainingSeconds <= 0) {
+            timesUp();
+            return;
+        }
+    }
+    if (nowMs() - Math.max(lastAcceptedAt, playingSince) > WATCHDOG_MS) {
+        beginReconnect();
+    }
+}
+
+function showReconnectCover(show) {
+    var cover = document.getElementById('reconnect-overlay');
+    if (cover) cover.style.display = show ? 'flex' : 'none';
+}
+
+// R12: pause under the "Connection lost" cover and keep checking in.
+function beginReconnect() {
+    if (reconnecting || stopped) return;
+    reconnecting = true;
+    showReconnectCover(true);
+    if (player && player.pauseVideo) player.pauseVideo();
+    if (!retryInterval) {
+        retryInterval = setInterval(function() { checkIn('paused'); }, RETRY_INTERVAL_MS);
+    }
+}
+
+// R14: leave reconnecting before resuming, so the PLAYING it causes is allowed.
+function endReconnect() {
+    reconnecting = false;
+    if (retryInterval) { clearInterval(retryInterval); retryInterval = null; }
+    showReconnectCover(false);
+    if (player && player.playVideo) player.playVideo();
+}
+
+// R15: after this, no check-in is sent and late responses are ignored.
+function haltPlayback() {
+    stopped = true;
+    isPlaying = false;
+    reconnecting = false;
+    stopCheckIns();
+    if (retryInterval) { clearInterval(retryInterval); retryInterval = null; }
+    if (endCheckInterval) { clearInterval(endCheckInterval); endCheckInterval = null; }
+    showReconnectCover(false);
+    stopPositionSaving();
+    if (player && player.pauseVideo) player.pauseVideo();
+}
+
+// R9: logged out, video revoked, or profile switched in another tab.
+function stopAndLeave(url) {
+    if (stopped) return;
+    haltPlayback();
+    window.location.href = url;
 }
 
 function updateTimeDisplay() {
@@ -475,90 +655,41 @@ function updateTimeDisplay() {
 }
 
 function timesUp() {
-    isPlaying = false;
-    clearInterval(heartbeatInterval); heartbeatInterval = null;
-    clearInterval(countdownInterval); countdownInterval = null;
-    clearInterval(endCheckInterval); endCheckInterval = null;
-    stopPositionSaving();
+    if (stopped) return;
+    // One last check-in so the seconds since the previous one are credited
+    // (the countdown can reach 0 between check-ins). Sent before haltPlayback()
+    // sets `stopped`; nothing is sent after it (R15).
+    if (isPlaying) beaconCheckIn('paused');
+    haltPlayback();
     clearPlaybackPosition();
-    if (player && player.pauseVideo) player.pauseVideo();
     var overlay = document.getElementById('time-overlay');
     if (overlay) overlay.style.display = 'flex';
-    if (playSeconds > 0) {
-        doHeartbeat(playSeconds, Math.floor(getCurrentPlaybackSeconds()));
-        playSeconds = 0;
-    }
     setTimeout(function() { window.location.href = '/'; }, 3000);
 }
 
-function sendHeartbeat() {
-    if (playSeconds <= 0) return;
-    var secs = playSeconds;
-    var positionSeconds = Math.floor(getCurrentPlaybackSeconds());
-    playSeconds = 0;
-    doHeartbeat(secs, positionSeconds);
-}
-
-function flushWatchProgressOnExit() {
-    var positionSeconds = Math.floor(getCurrentPlaybackSeconds());
-    if (playSeconds <= 0 && positionSeconds <= 0) return;
-    if (exitFlushSent) return;
-    exitFlushSent = true;
-    var secs = Math.min(Math.max(playSeconds, 0), 60);
-    playSeconds = 0;
-    var payload = JSON.stringify({video_id: videoId, seconds: secs, position_seconds: positionSeconds});
-    if (navigator.sendBeacon) {
-        try {
-            var blob = new Blob([payload], {type: 'application/json'});
-            if (navigator.sendBeacon('/api/watch-heartbeat', blob)) {
-                return;
-            }
-        } catch (e) {}
-    }
-    fetch('/api/watch-heartbeat', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: payload,
-        keepalive: true
-    }).catch(function() {});
-}
-
-function doHeartbeat(secs, positionSeconds) {
-    fetch('/api/watch-heartbeat', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({video_id: videoId, seconds: secs, position_seconds: Math.max(positionSeconds || 0, 0)})
-    }).then(function(r) {
-        if (r.status === 403) {
-            timesUp();
-            return null;
-        }
-        return r.json();
-    }).then(function(data) {
-        if (!data) return;
-        if (hasTimeLimit && typeof data.remaining === 'number' && data.remaining >= 0) {
-            remainingSeconds = data.remaining;
-            updateTimeDisplay();
-            if (remainingSeconds <= 0) timesUp();
-        }
-    }).catch(function() {});
-}
-
+// Browsers fire pagehide before the visibilitychange of a page being left, so
+// once pagehide has run the page counts as paused: otherwise the visibility
+// check-in would report 'playing' last and the server would keep timing a
+// page that is gone.
+var pageHiding = false;
 window.addEventListener('pagehide', function() {
+    pageHiding = true;
     savePlaybackPosition();
-    flushWatchProgressOnExit();
+    beaconCheckIn('paused');
+});
+window.addEventListener('pageshow', function() {
+    pageHiding = false;
 });
 window.addEventListener('focus', function() {
-    exitFlushSent = false;
     attemptAutoplayIfActive();
 });
 document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'hidden') {
+        // R4: report the current state; do not pause the video.
         savePlaybackPosition();
-        flushWatchProgressOnExit();
+        beaconCheckIn(isPlaying && !pageHiding ? 'playing' : 'paused');
         return;
     }
-    exitFlushSent = false;
     attemptAutoplayIfActive();
 });
 </script>

@@ -669,7 +669,7 @@ class TestWatchPage:
         assert "brg-watch-position:" in resp.text
         assert "localStorage.setItem(playbackStorageKey" in resp.text
         assert "pagehide" in resp.text
-        assert "exitFlushSent" in resp.text
+        assert "beaconCheckIn" in resp.text
         assert "document.visibilityState === 'visible'" in resp.text
         assert "attemptAutoplayIfActive" in resp.text
         assert "brg-nav-history" in resp.text
@@ -865,6 +865,20 @@ class TestWatchCheckIn:
         resp = _check_in(client, "chkin00000A")
         assert resp.status_code == 401
         assert resp.json() == {"error": "unauthorized"}
+
+    def test_watch_page_has_overlays_and_check_in_code_without_a_limit(self, auth_client, store):
+        _approved(store, "chkin00000A")
+        resp = auth_client.get("/watch/chkin00000A")
+        assert resp.status_code == 200
+        assert 'id="time-overlay"' in resp.text
+        assert 'id="reconnect-overlay"' in resp.text
+        assert "Connection lost" in resp.text
+        assert "The video will continue when the connection is back." in resp.text
+        for gone in ("playSeconds", "sendHeartbeat", "doHeartbeat", "flushWatchProgressOnExit"):
+            assert gone not in resp.text
+        for needed in ("CHECKIN_INTERVAL_MS = 10000", "CHECKIN_TIMEOUT_MS = 8000",
+                       "WATCHDOG_MS = 25000", "RETRY_INTERVAL_MS = 5000"):
+            assert needed in resp.text
 
 
 # ---------------------------------------------------------------------------
