@@ -98,8 +98,10 @@ var CHECKIN_TIMEOUT_MS = 8000;    // abort a hung check-in so it counts as a fai
 var WATCHDOG_MS = 25000;          // pause if no check-in accepted for this long while playing
 var RETRY_INTERVAL_MS = 5000;     // cadence while the "Connection lost" cover is up
 var MAX_POSITION_SECONDS = 86400; // server's limit for position_seconds
+var TICK_CREDIT_CAP_MS = 5000;    // most one tick adds: time the page was frozen is not play
 var lastAcceptedAt = 0;           // nowMs() of the last accepted check-in
-var playingSince = 0;             // nowMs() when this stretch of playing began
+var unconfirmedMs = 0;            // playing time since the last accepted check-in
+var lastTickAt = 0;               // nowMs() of the last tick, or of the start of playing
 var reconnecting = false;
 var stopped = false;              // set by timesUp() / stopAndLeave(): no more check-ins
 var checkinInterval = null;
@@ -315,7 +317,7 @@ function onPlayerStateChange(event) {
         startPositionSaving();
         if (!wasPlaying) {
             // R2: check in at once, then every CHECKIN_INTERVAL_MS.
-            playingSince = nowMs();
+            lastTickAt = nowMs();
             checkIn('playing');
         }
         startCheckIns();
@@ -464,8 +466,11 @@ function checkInBody(state) {
     return JSON.stringify(body);
 }
 
-// R6-R10. Only a 200 carrying the server's {remaining: <number>} is accepted;
-// network errors, timeouts, 429 and 5xx do nothing and the watchdog decides.
+// R6-R10, with R9 as amended (A1). Only a 200 carrying the server's
+// {remaining: <number>} is accepted. Apart from a 401, the page stops only on
+// replies that are recognisably the app's own; anything else (a proxy's 404
+// during a restart, 429, 5xx, a captive portal, network errors, timeouts) is
+// a failure and the watchdog decides.
 function checkIn(state) {
     if (stopped) return;
     var timer = null;
@@ -484,27 +489,24 @@ function checkIn(state) {
     }
     fetch('/api/watch-heartbeat', options).then(function(r) {
         if (stopped) return null;
-        if (r.status === 200) {
-            return readJson(r).then(function(data) {
-                if (stopped) return;
-                if (data && typeof data.remaining === 'number') onCheckInAccepted(data);
-            });
-        }
         if (r.status === 401) {
+            // Not signed in, whether the app or a sign-in proxy said so.
             stopAndLeave('/login');
             return null;
         }
-        if (r.status === 403) {
-            return readJson(r).then(function(data) {
-                if (stopped) return;
-                if (data && data.error === 'outside_schedule') timesUp();
-                else stopAndLeave('/');
-            });
-        }
-        if (r.status >= 400 && r.status < 500 && r.status !== 429) {
-            stopAndLeave('/');
-        }
-        return null;
+        return readJson(r).then(function(data) {
+            if (stopped || !data || typeof data !== 'object') return;
+            var status = r.status;
+            if (status === 200) {
+                if (typeof data.remaining === 'number') onCheckInAccepted(data);
+            } else if (status === 403 && data.error === 'outside_schedule') {
+                timesUp();
+            } else if ((status === 403 && data.error === 'profile_changed')
+                    || (status === 400 && (data.error === 'not_approved' || data.error === 'invalid'))
+                    || (status === 422 && Object.prototype.hasOwnProperty.call(data, 'detail'))) {
+                stopAndLeave('/');
+            }
+        });
     }).then(function() {
         if (timer) clearTimeout(timer);
     }, function() {
@@ -537,6 +539,7 @@ function beaconCheckIn(state) {
 // R7, R14.
 function onCheckInAccepted(data) {
     lastAcceptedAt = nowMs();
+    unconfirmedMs = 0;  // R12 (A2): only an accepted check-in resets it
     if (data.remaining >= 0) {
         hasTimeLimit = true;
         remainingSeconds = data.remaining;
@@ -552,9 +555,15 @@ function onCheckInAccepted(data) {
     if (reconnecting) endReconnect();
 }
 
-// R11, R12. Runs every second while playing.
+// R11, and R12 as amended (A2): the watchdog counts playing time not yet
+// confirmed by an accepted check-in. Pausing, playing, seeking or buffering
+// does not reset it, so they cannot buy a fresh 25 seconds during an outage.
+// Runs every second while playing.
 function tick() {
     if (stopped || reconnecting || !isPlaying) return;
+    var now = nowMs();
+    unconfirmedMs += Math.min(Math.max(now - lastTickAt, 0), TICK_CREDIT_CAP_MS);
+    lastTickAt = now;
     if (hasTimeLimit) {
         remainingSeconds--;
         updateTimeDisplay();
@@ -563,7 +572,7 @@ function tick() {
             return;
         }
     }
-    if (nowMs() - Math.max(lastAcceptedAt, playingSince) > WATCHDOG_MS) {
+    if (unconfirmedMs > WATCHDOG_MS) {
         beginReconnect();
     }
 }

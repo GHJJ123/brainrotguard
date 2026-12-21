@@ -879,6 +879,9 @@ class TestWatchCheckIn:
         for needed in ("CHECKIN_INTERVAL_MS = 10000", "CHECKIN_TIMEOUT_MS = 8000",
                        "WATCHDOG_MS = 25000", "RETRY_INTERVAL_MS = 5000"):
             assert needed in resp.text
+        assert "TICK_CREDIT_CAP_MS = 5000" in resp.text
+        assert "unconfirmedMs" in resp.text
+        assert "playingSince" not in resp.text
 
 
 # ---------------------------------------------------------------------------
