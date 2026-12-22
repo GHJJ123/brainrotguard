@@ -13,6 +13,7 @@ import httpx
 
 from data.child_store import ChildStore
 from web.helpers import annotate_categories
+from web.watch_meter import WatchMeter
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +91,9 @@ def init_app_state(state):
     state.catalog_cache_times = {}
     # Word filter cache
     state.word_filter_cache = None
-    # Heartbeat dedup
-    state.last_heartbeat = {}
-    state.heartbeat_last_cleanup = 0.0
+    # Server-side watch clock (see web/watch_meter.py)
+    state.watch_meter = WatchMeter()
+    state.watch_clock = time.monotonic  # injectable so tests can control time
 
 
 # ---------------------------------------------------------------------------

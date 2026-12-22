@@ -448,3 +448,123 @@ class TestVideoStoreClose:
     def test_close(self, tmp_path):
         store = VideoStore(db_path=str(tmp_path / "close_test.db"))
         store.close()  # Should not raise
+
+
+class TestCategoryResolution:
+    def _today(self):
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def test_usage_follows_channel_matched_by_name_when_row_has_no_id(self, video_store):
+        video_store.add_channel("Edu Channel", "allowed", category="edu")
+        video_store.add_video("catres00001", "V", "Edu Channel", channel_id="UCedu")
+        video_store.record_watch_seconds("catres00001", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}
+
+    def test_usage_follows_channel_matched_by_id_when_name_differs(self, video_store):
+        video_store.add_channel("Old Name", "allowed", channel_id="UCedu", category="edu")
+        video_store.add_video("catres00002", "V", "New Name", channel_id="UCedu")
+        video_store.record_watch_seconds("catres00002", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}
+
+    def test_video_category_beats_channel_category(self, video_store):
+        video_store.add_channel("Edu Channel", "allowed", channel_id="UCedu", category="edu")
+        video_store.add_video("catres00003", "V", "Edu Channel", channel_id="UCedu")
+        video_store.set_video_category("catres00003", "fun")
+        video_store.record_watch_seconds("catres00003", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"fun": 1.0}
+
+    def test_id_match_beats_name_match_and_time_is_counted_once(self, video_store):
+        video_store.add_channel("Shared Name", "allowed", category="edu")
+        video_store.add_channel("Other Row", "allowed", channel_id="UCfun", category="fun")
+        video_store.add_video("catres00004", "V", "Shared Name", channel_id="UCfun")
+        video_store.record_watch_seconds("catres00004", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"fun": 1.0}
+
+    def test_no_channel_row_leaves_category_unset(self, video_store):
+        video_store.add_video("catres00005", "V", "Nobody")
+        video_store.record_watch_seconds("catres00005", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {None: 1.0}
+
+    def test_breakdown_uses_the_same_rule(self, video_store):
+        video_store.add_channel("Edu Channel", "allowed", category="edu")
+        video_store.add_video("catres00001", "V", "Edu Channel", channel_id="UCedu")
+        video_store.record_watch_seconds("catres00001", 60)
+        rows = video_store.get_daily_watch_breakdown(self._today())
+        assert [(r["video_id"], r["category"]) for r in rows] == [("catres00001", "edu")]
+
+    def test_get_channel_category_by_id_then_name(self, video_store):
+        video_store.add_channel("Old Name", "allowed", channel_id="UCedu", category="edu")
+        video_store.add_channel("Named", "allowed", category="fun")
+        assert video_store.get_channel_category("New Name", channel_id="UCedu") == "edu"
+        assert video_store.get_channel_category("Named", channel_id="UCnone") == "fun"
+        assert video_store.get_channel_category("Nobody", channel_id="UCnone") is None
+        assert video_store.get_channel_category("Named") == "fun"
+
+    def test_name_match_ignores_case(self, video_store):
+        video_store.add_channel("Edu Channel", "allowed", category="edu")
+        video_store.add_video("catres00006", "V", "EDU CHANNEL")
+        video_store.record_watch_seconds("catres00006", 60)
+        assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}
+
+    def test_rows_sharing_a_channel_id_resolve_to_the_first_added_in_any_scan_order(self, video_store):
+        # Two rows can share a channel_id, e.g. a channel re-added under its new
+        # name after a rename. The limit check and the totals must pick the same
+        # row however SQLite reads them; reverse_unordered_selects flips the order
+        # of any query that does not fix one.
+        video_store.add_channel("Old Name", "allowed", channel_id="UCdup", category="edu")
+        video_store.add_channel("New Name", "allowed", channel_id="UCdup", category="fun")
+        video_store.add_video("catres00007", "V", "Newer Name", channel_id="UCdup")
+        video_store.record_watch_seconds("catres00007", 60)
+        for reverse in ("OFF", "ON"):
+            video_store.conn.execute(f"PRAGMA reverse_unordered_selects = {reverse}")
+            assert video_store.get_channel_category("Newer Name", channel_id="UCdup") == "edu", reverse
+            assert video_store.get_daily_watch_by_category(self._today()) == {"edu": 1.0}, reverse
+            rows = video_store.get_daily_watch_breakdown(self._today())
+            assert [r["category"] for r in rows] == ["edu"], reverse
+
+
+def _channel_lookups(store):
+    """Query-plan lines for the `channels` lookups in the watched-category SQL."""
+    import re
+    from data.video_store import _WATCHED_CATEGORY_SQL
+    plan = store.conn.execute(
+        f"EXPLAIN QUERY PLAN SELECT {_WATCHED_CATEGORY_SQL} FROM videos v"
+    ).fetchall()
+    return [r["detail"] for r in plan
+            if re.match(r"(SCAN|SEARCH) (TABLE channels|c\b)", r["detail"])]
+
+
+def _assert_channel_id_is_searched(store):
+    lookups = _channel_lookups(store)
+    assert any("channel_id=?" in line for line in lookups), lookups
+    assert not any(line.startswith("SCAN") for line in lookups), lookups
+
+
+class TestChannelLookupIndex:
+    """Usage totals look a watched video's channel up once per watch_log row."""
+
+    def test_lookup_by_channel_id_uses_an_index(self, video_store):
+        _assert_channel_id_is_searched(video_store)
+
+    def test_index_survives_the_channels_rebuild_on_a_database_from_before_profiles(self, tmp_path):
+        import sqlite3
+        db = tmp_path / "legacy.db"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE channels (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " channel_name TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+            " status TEXT NOT NULL DEFAULT 'allowed',"
+            " added_at TEXT NOT NULL DEFAULT (datetime('now')))"
+        )
+        conn.execute("INSERT INTO channels (channel_name) VALUES ('Old Channel')")
+        conn.commit()
+        conn.close()
+        store = VideoStore(db_path=str(db))
+        try:
+            assert store.conn.execute(
+                "SELECT profile_id FROM channels WHERE channel_name = 'Old Channel'"
+            ).fetchone()[0] == "default"
+            _assert_channel_id_is_searched(store)
+        finally:
+            store.close()

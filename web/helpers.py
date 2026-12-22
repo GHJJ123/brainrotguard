@@ -1,6 +1,6 @@
 """Shared constants, models, and helper functions used across web routers."""
 
-from typing import Optional
+from typing import Literal, Optional
 import re
 import secrets
 
@@ -39,15 +39,14 @@ _ERROR_MESSAGES = {
     "fetch_failed": "Couldn't load video info \u2014 it may be private, age-restricted, or region-locked.",
 }
 
-# Heartbeat dedup
-_HEARTBEAT_MIN_INTERVAL = 8    # seconds (must be < client heartbeat interval)
-_HEARTBEAT_EVICT_AGE = 120     # evict entries older than this (seconds)
-
 
 class HeartbeatRequest(BaseModel):
+    # Unknown fields (such as ``seconds`` from pages opened before server-side
+    # counting) are ignored, so those pages keep working. Do not forbid extras.
     video_id: str
-    seconds: int
+    state: Literal["playing", "paused", "ended"] = "playing"
     position_seconds: Optional[int] = Field(None, ge=0, le=86400)
+    profile_id: Optional[str] = Field(None, max_length=64)
 
 
 # ---------------------------------------------------------------------------
@@ -203,13 +202,18 @@ def get_time_limit_info(store, wl_cfg) -> dict | None:
 
 
 def resolve_video_category(video: dict, store=None) -> str:
-    """Resolve effective category: video override > channel default > fun."""
+    """Resolve effective category: video override > channel default > fun.
+
+    The channel is matched by channel_id first, then by name, the same rule the
+    usage totals use (data/video_store.py, _WATCHED_CATEGORY_SQL).
+    """
     cat = video.get("category")
     if cat:
         return cat
-    channel_name = video.get("channel_name", "")
-    if channel_name and store:
-        ch_cat = store.get_channel_category(channel_name)
+    channel_name = video.get("channel_name") or ""
+    channel_id = video.get("channel_id") or ""
+    if (channel_name or channel_id) and store:
+        ch_cat = store.get_channel_category(channel_name, channel_id=channel_id)
         if ch_cat:
             return ch_cat
     return "fun"

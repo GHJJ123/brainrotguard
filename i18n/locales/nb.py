@@ -91,6 +91,8 @@ TRANSLATIONS: dict[str, str] = {
     "Less than 5 minutes remaining": "Mindre enn 5 minutter igjen",
     "Less than 1 minute remaining!": "Mindre enn 1 minutt igjen!",
     "Redirecting to home...": "Sender deg hjem...",
+    "Connection lost": "Mistet forbindelsen",
+    "The video will continue when the connection is back.": "Videoen fortsetter når forbindelsen er tilbake.",
     "Fullscreen": "Fullskjerm",
     "Video finished": "Videoen er ferdig",
     "Results": "Resultater",

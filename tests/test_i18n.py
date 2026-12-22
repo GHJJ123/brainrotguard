@@ -1,6 +1,6 @@
 """Tests for locale and time formatting helpers."""
 
-from i18n import app_name, format_time, format_time_compact, normalize_time_format
+from i18n import app_name, format_time, format_time_compact, normalize_time_format, t
 
 
 class TestAppName:
@@ -41,3 +41,10 @@ class TestFormatTimeCompact:
 
     def test_compact_24h(self):
         assert format_time_compact("20:00", "en", time_format="24h") == "20"
+
+
+class TestReconnectStrings:
+    def test_norwegian(self):
+        assert t("nb", "Connection lost") == "Mistet forbindelsen"
+        assert (t("nb", "The video will continue when the connection is back.")
+                == "Videoen fortsetter når forbindelsen er tilbake.")

@@ -15,6 +15,25 @@ from youtube.extractor import THUMB_ALLOWED_HOSTS
 
 logger = logging.getLogger(__name__)
 
+# A watched video's category, for usage totals: the video's own category, else
+# the category of the profile's channel row with the same channel_id, else of the
+# row with the same name (case-insensitive). NULL or '' counts as absent at every
+# step. Each lookup takes one row, the first added (ORDER BY c.id), so a video
+# is never counted twice, and when two rows share a channel_id every caller
+# picks the same one. Same rule as get_channel_category and
+# resolve_video_category.
+_WATCHED_CATEGORY_SQL = (
+    "COALESCE("
+    " NULLIF(v.category, ''),"
+    " (SELECT c.category FROM channels c WHERE c.profile_id = v.profile_id"
+    "   AND v.channel_id IS NOT NULL AND v.channel_id != ''"
+    "   AND c.channel_id = v.channel_id"
+    "   AND c.category IS NOT NULL AND c.category != '' ORDER BY c.id LIMIT 1),"
+    " (SELECT c.category FROM channels c WHERE c.profile_id = v.profile_id"
+    "   AND c.channel_name = v.channel_name COLLATE NOCASE"
+    "   AND c.category IS NOT NULL AND c.category != '' ORDER BY c.id LIMIT 1))"
+)
+
 
 def _validate_thumbnail_url(url: Optional[str]) -> Optional[str]:
     """Return the URL only if it points to an allowlisted YouTube CDN host."""
@@ -142,6 +161,16 @@ class VideoStore:
 
         # Run multi-child profile migrations for existing databases
         self._migrate_profile_id()
+
+        # After the migrations: only then does every database's channels table have
+        # profile_id, and the channels rebuild drops the table's indexes. Usage
+        # totals look a watched video's channel up by id once per watch_log row
+        # (_WATCHED_CATEGORY_SQL); without this index each lookup reads the table.
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_channels_profile_channel_id "
+            "ON channels(profile_id, channel_id)"
+        )
+        self.conn.commit()
 
     _ALLOWED_TABLES = {"channels", "videos", "watch_log", "settings", "search_log", "word_filters", "profiles"}
     _ALLOWED_COLUMNS = {"channel_id", "handle", "category", "is_short", "profile_id", "avatar_icon", "avatar_color", "yt_view_count", "resume_seconds"}
@@ -777,15 +806,30 @@ class VideoStore:
             self.conn.commit()
             return cursor.rowcount
 
-    def get_channel_category(self, channel_name: str, profile_id: str = "default") -> Optional[str]:
-        """Get a channel's assigned category for a profile."""
+    def get_channel_category(self, channel_name: str, profile_id: str = "default",
+                             channel_id: str = "") -> Optional[str]:
+        """Get a channel's assigned category for a profile.
+
+        Matches the channel row by channel_id first (when one is given), then by
+        name, ignoring case; a row with no category is skipped at each step, and
+        of several matching rows the first added wins (as in _WATCHED_CATEGORY_SQL).
+        """
         with self._lock:
-            cursor = self.conn.execute(
-                "SELECT category FROM channels WHERE channel_name = ? COLLATE NOCASE AND profile_id = ?",
+            if channel_id:
+                row = self.conn.execute(
+                    "SELECT category FROM channels WHERE channel_id = ? AND profile_id = ? "
+                    "AND category IS NOT NULL AND category != '' ORDER BY id LIMIT 1",
+                    (channel_id, profile_id),
+                ).fetchone()
+                if row:
+                    return row[0]
+            row = self.conn.execute(
+                "SELECT category FROM channels WHERE channel_name = ? COLLATE NOCASE "
+                "AND profile_id = ? AND category IS NOT NULL AND category != '' "
+                "ORDER BY id LIMIT 1",
                 (channel_name, profile_id),
-            )
-            row = cursor.fetchone()
-            return row[0] if row and row[0] else None
+            ).fetchone()
+            return row[0] if row else None
 
     def get_daily_watch_by_category(self, date_str: str, utc_bounds: tuple[str, str] | None = None,
                                      profile_id: str = "default") -> dict:
@@ -794,16 +838,14 @@ class VideoStore:
         end_clause = "?" if utc_bounds else "date(?, '+1 day')"
         with self._lock:
             cursor = self.conn.execute(
-                "SELECT COALESCE(v.category, c.category) as cat, "
+                f"SELECT {_WATCHED_CATEGORY_SQL} as cat, "
                 "       COALESCE(SUM(w.duration), 0) as total_sec "
                 "FROM watch_log w "
                 "LEFT JOIN videos v ON w.video_id = v.video_id AND v.profile_id = ? "
-                "LEFT JOIN channels c ON v.channel_id IS NOT NULL AND v.channel_id != '' "
-                "  AND v.channel_id = c.channel_id AND c.profile_id = ? "
                 f"WHERE w.watched_at >= ? AND w.watched_at < {end_clause} "
                 "AND w.profile_id = ? "
                 "GROUP BY cat",
-                (profile_id, profile_id, start, end, profile_id),
+                (profile_id, start, end, profile_id),
             )
             return {row[0]: row[1] / 60.0 for row in cursor.fetchall()}
 
@@ -905,15 +947,13 @@ class VideoStore:
                 "SELECT w.video_id, COALESCE(SUM(w.duration), 0) as total_sec,"
                 "       v.title, v.channel_name, v.thumbnail_url,"
                 "       v.duration, v.channel_id,"
-                "       COALESCE(v.category, c.category) as category "
+                f"       {_WATCHED_CATEGORY_SQL} as category "
                 "FROM watch_log w "
                 "LEFT JOIN videos v ON w.video_id = v.video_id AND v.profile_id = ? "
-                "LEFT JOIN channels c ON v.channel_id IS NOT NULL AND v.channel_id != '' "
-                "  AND v.channel_id = c.channel_id AND c.profile_id = ? "
                 f"WHERE w.watched_at >= ? AND w.watched_at < {end_clause} "
                 "AND w.profile_id = ? "
                 "GROUP BY w.video_id ORDER BY total_sec DESC",
-                (profile_id, profile_id, start, end, profile_id),
+                (profile_id, start, end, profile_id),
             )
             return [
                 {
