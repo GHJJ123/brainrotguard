@@ -111,6 +111,19 @@ def get_profile_cache(state, profile_id: str) -> dict:
     return caches[profile_id]
 
 
+def _drop_removed_channels(state, profile_id: str):
+    """Take channels that are no longer allowed out of a profile's cache."""
+    vs = getattr(state, "video_store", None)
+    if not vs:
+        return
+    cache = get_profile_cache(state, profile_id)
+    allowed = ChildStore(vs, profile_id).get_channels_with_ids("allowed")
+    keep = {key for ch_name, cid, _h, _c in allowed for key in (cid, ch_name)}
+    for videos_by_channel in (cache["channels"], cache["shorts"]):
+        for key in videos_by_channel.keys() - keep:
+            del videos_by_channel[key]
+
+
 async def _refresh_channel_cache_for_profile(state, profile_id: str):
     """Reload a profile's channels, one reload at a time.
 
@@ -125,7 +138,10 @@ async def _refresh_channel_cache_for_profile(state, profile_id: str):
     try:
         while cache["reload_wanted"]:
             cache["reload_wanted"] = False
-            await _load_channels(state, profile_id)
+            try:
+                await _load_channels(state, profile_id)
+            except Exception as e:
+                logger.error("Channel cache refresh error for profile '%s': %s", profile_id, e)
     finally:
         cache["reloading"] = False
 
@@ -155,18 +171,23 @@ async def _load_channels(state, profile_id: str):
     async def fetch_videos(rows) -> dict[str, list[dict]]:
         tasks = [fetch_channel_videos(name, max_results=max_vids, channel_id=cid) for name, cid, _handle, _cat in rows]
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        fetched = {}
+        videos = {}
         for (ch_name, cid, _h, _c), result in zip(rows, results):
             if isinstance(result, Exception):
                 logger.error("Channel cache fetch failed for '%s': %s", ch_name, result)
                 result = []
-            fetched[cid or ch_name] = result
-        return fetched
+            videos[cid or ch_name] = result
+        return videos
 
     # The extractor returns an empty list when a fetch fails, so an empty list
     # never replaces the videos (or Shorts) that a channel already has.
-    channels = {key: videos or cache["channels"].get(key, [])
-                for key, videos in (await fetch_videos(allowed)).items()}
+    fetched = await fetch_videos(allowed)
+    previous = cache["channels"]
+    channels = {}
+    for ch_name, cid, _h, _c in allowed:
+        cache_key = cid or ch_name
+        # Until its id is known, a channel is stored under its name.
+        channels[cache_key] = fetched[cache_key] or previous.get(cache_key) or previous.get(ch_name, [])
     channel_id_to_name = {cid: ch_name for ch_name, cid, _h, _c in allowed if cid}
 
     # Fetch Shorts from each channel's /shorts tab
@@ -198,17 +219,19 @@ async def _load_channels(state, profile_id: str):
     cache["channels"] = channels
     cache["shorts"] = shorts
     cache["id_to_name"] = channel_id_to_name
+    _drop_removed_channels(state, profile_id)  # some may have been removed during the fetches
     cache["updated_at"] = time.monotonic()
     logger.info("Refreshed channel cache for profile '%s': %d channels, %d with shorts",
                 profile_id, len(channels), sum(1 for v in shorts.values() if v))
 
     # The next reload can be hours away, so a channel with nothing to show gets one more try.
-    # The others are on the page by now and do not wait for it.
-    empty = [row for row in allowed if not channels[row[1] or row[0]]]
-    if empty:
+    # The others are on the page by now and do not wait for it. A reload already asked for does it instead.
+    empty = [row for row in allowed if not channels.get(row[1] or row[0])]
+    if empty and not cache["reload_wanted"]:
         channels.update(await fetch_videos(empty))
+        _drop_removed_channels(state, profile_id)
         cache["updated_at"] = time.monotonic()
-        still_empty = [ch_name for ch_name, cid, _h, _c in empty if not channels[cid or ch_name]]
+        still_empty = [ch_name for ch_name, cid, _h, _c in empty if not channels.get(cid or ch_name)]
         if still_empty:
             logger.warning("No videos for %d of %d channels of profile '%s' after a second try: %s",
                            len(still_empty), len(channels), profile_id, ", ".join(still_empty))
@@ -232,6 +255,7 @@ def invalidate_channel_cache(state, profile_id: str = ""):
     invalidate_catalog_cache(state)
     if profile_id:
         cache = get_profile_cache(state, profile_id)
+        _drop_removed_channels(state, profile_id)
         cache["updated_at"] = 0.0
         try:
             loop = asyncio.get_running_loop()

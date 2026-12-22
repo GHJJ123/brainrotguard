@@ -256,8 +256,9 @@ def _fetch_from_channel_page(channel_id: str, channel_name: str, max_results: in
 
 # Channel fetches have their own few threads. A reload asks for every allowed channel
 # at once, and in the shared default pool a child's search would wait behind them all.
-# More threads would not load the list faster: yt-dlp spends much of a fetch parsing,
-# which only one thread can do at a time and which slows down the web pages meanwhile.
+# There are only three because yt-dlp parses a lot, which one thread can do at a time and
+# which slows down the web pages. More threads help only where waiting for YouTube takes
+# most of a fetch.
 _CHANNEL_FETCH_THREADS = 3
 _channel_fetch_pool = ThreadPoolExecutor(
     max_workers=_CHANNEL_FETCH_THREADS, thread_name_prefix="channel-fetch")

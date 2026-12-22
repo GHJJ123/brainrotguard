@@ -152,6 +152,7 @@ def test_cancelled_reload_drops_the_fetches_still_waiting(video_store, fake_ydl)
 
     asyncio.run(_cancel_midway())
     assert len(fetched) == yt._CHANNEL_FETCH_THREADS + 1
+    assert not get_profile_cache(state, "default")["reloading"], "the next reload would never start"
 
 
 # ---------------------------------------------------------------------------
@@ -273,3 +274,89 @@ def test_changes_during_a_reload_lead_to_one_more_reload(video_store):
 
     _reload(state)
     assert len(extractor.calls) == 6, "a later reload runs as usual"
+
+
+def test_removed_channel_leaves_the_page_without_waiting_for_a_reload(video_store):
+    state = _state(video_store, FakeExtractor(), ["UCa", "UCb"], shorts=True)
+    _reload(state)
+
+    video_store.remove_channel("Channel UCa")
+    invalidate_channel_cache(state, "default")
+
+    cache = get_profile_cache(state, "default")
+    assert list(cache["channels"]) == ["UCb"]
+    assert list(cache["shorts"]) == ["UCb"]
+    assert [v["channel_name"] for v in build_catalog(state)] == ["UCb"]
+
+
+@pytest.mark.parametrize("during", ["first try", "second try"])
+def test_running_reload_does_not_bring_back_a_removed_channel(video_store, during):
+    """What the page holds is looked at when the follow-up reload begins."""
+    on_page = []
+
+    class RemovedMidway(FakeExtractor):
+        async def fetch_channel_videos(self, channel_name, max_results=10, channel_id=None):
+            videos = await super().fetch_channel_videos(channel_name, max_results, channel_id)
+            if channel_id == "UCa" and self.calls.count("UCa") == (1 if during == "first try" else 2):
+                video_store.remove_channel("Channel UCa")
+                invalidate_channel_cache(state, "default")
+            if channel_id == "UCb" and self.calls.count("UCb") == 2:
+                on_page.append(list(get_profile_cache(state, "default")["channels"]))
+            return videos
+
+    extractor = RemovedMidway()
+    if during == "second try":
+        extractor.fails_once = {"UCa"}
+    state = _state(video_store, extractor, ["UCa", "UCb"])
+    _reload(state)
+    assert on_page == [["UCb"]]
+
+
+def test_waiting_reload_takes_the_place_of_the_second_try(video_store):
+    extractor = FakeExtractor()
+    extractor.answers = {"UCa": []}
+    state = _state(video_store, extractor, ["UCa", "UCb"])
+
+    async def _ask_again_midway():
+        reload = asyncio.create_task(web_cache._refresh_channel_cache_for_profile(state, "default"))
+        while not extractor.calls:
+            await asyncio.sleep(0)
+        await web_cache._refresh_channel_cache_for_profile(state, "default")
+        await reload
+
+    asyncio.run(_ask_again_midway())
+    assert extractor.calls.count("UCb") == 2
+    assert extractor.calls.count("UCa") == 3, "one try in each reload, and a second try only in the last"
+
+
+def test_channel_keeps_its_videos_when_its_id_becomes_known(video_store):
+    """Such a channel moves from being stored under its name to being stored under its id."""
+    class ByName(FakeExtractor):
+        async def fetch_channel_videos(self, channel_name, max_results=10, channel_id=None):
+            return [] if channel_id else [_video("byname")]
+
+    state = _state(video_store, ByName(), [])
+    video_store.add_channel("New channel", "allowed")
+    _reload(state)
+    video_store.update_channel_id("New channel", "UCnew")
+    invalidate_channel_cache(state, "default")
+    _reload(state)
+    assert get_profile_cache(state, "default")["channels"] == {"UCnew": [_video("byname")]}
+
+
+def test_reload_asked_for_during_one_that_breaks_still_runs(video_store, monkeypatch):
+    extractor = FakeExtractor()
+    state = _state(video_store, extractor, ["UCa"])
+    load, loads = web_cache._load_channels, []
+
+    async def _break_the_first(state, profile_id):
+        loads.append(profile_id)
+        if len(loads) == 1:
+            await web_cache._refresh_channel_cache_for_profile(state, profile_id)
+            raise RuntimeError("database is locked")
+        await load(state, profile_id)
+
+    monkeypatch.setattr(web_cache, "_load_channels", _break_the_first)
+    _reload(state)
+    assert len(loads) == 2
+    assert _without_videos(state) == [] and extractor.calls == ["UCa"]
