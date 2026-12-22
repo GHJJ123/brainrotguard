@@ -304,7 +304,7 @@ var endCheckInterval = null;
 function onPlayerStateChange(event) {
     if (event.data === YT.PlayerState.PLAYING) {
         if (reconnecting || stopped) {
-            // R13: no playing under the "Connection lost" cover (the child can
+            // No playing under the "Connection lost" cover (the child can
             // tap play on the pause overlay), nor after the page has stopped.
             if (player && player.pauseVideo) player.pauseVideo();
             return;
@@ -316,7 +316,7 @@ function onPlayerStateChange(event) {
         restorePlaybackPosition();
         startPositionSaving();
         if (!wasPlaying) {
-            // R2: check in at once, then every CHECKIN_INTERVAL_MS.
+            // Check in at once, then every CHECKIN_INTERVAL_MS.
             lastTickAt = nowMs();
             checkIn('playing');
         }
@@ -324,16 +324,16 @@ function onPlayerStateChange(event) {
         if (!endCheckInterval) {
             endCheckInterval = setInterval(checkNearEnd, 1000);
         }
-        // A2: stretches shorter than a tick never reach tick(), so check here
+        // Stretches shorter than a tick never reach tick(), so check here
         // too: no playing on once 25 s of play are unconfirmed.
         if (unconfirmedMs > WATCHDOG_MS) beginReconnect();
         return;
     }
 
-    // R3: leaving PLAYING sends one check-in; transitions between two
+    // Leaving PLAYING sends one check-in; transitions between two
     // non-playing states (e.g. PAUSED -> BUFFERING) send nothing.
     var wasPlayingBefore = isPlaying;
-    // A2: count the play since the last tick, which stopping would otherwise lose.
+    // Count the play since the last tick, which stopping would otherwise lose.
     if (wasPlayingBefore && !reconnecting && !stopped) creditPlayingTime();
     isPlaying = false;
     stopCheckIns();
@@ -461,7 +461,7 @@ function stopCheckIns() {
     if (tickInterval) { clearInterval(tickInterval); tickInterval = null; }
 }
 
-// R1: {video_id, state, profile_id, position_seconds}. The position is left
+// Body: {video_id, state, profile_id, position_seconds}. The position is left
 // out under 1 s so the first check-in of a play does not reset it to 0, and
 // above the server's limit (long live streams), which it would reject.
 function checkInBody(state) {
@@ -471,7 +471,7 @@ function checkInBody(state) {
     return JSON.stringify(body);
 }
 
-// R6-R10, with R9 as amended (A1). Only a 200 carrying the server's
+// Sends one check-in. Only a 200 carrying the server's
 // {remaining: <number>} is accepted. Apart from a 401, the page stops only on
 // replies that are recognisably the app's own; anything else (a proxy's 404
 // during a restart, 429, 5xx, a captive portal, network errors, timeouts) is
@@ -519,7 +519,7 @@ function checkIn(state) {
     });
 }
 
-// R4, R5: fire-and-forget check-in that survives the page going away.
+// Fire-and-forget check-in that survives the page going away.
 function beaconCheckIn(state) {
     if (stopped) return;
     var payload = checkInBody(state);
@@ -541,10 +541,10 @@ function beaconCheckIn(state) {
     } catch (e) {}
 }
 
-// R7, R14.
+// Resets the watchdog, syncs the countdown and lifts the "Connection lost" cover.
 function onCheckInAccepted(data) {
     lastAcceptedAt = nowMs();
-    unconfirmedMs = 0;  // R12 (A2): only an accepted check-in resets it
+    unconfirmedMs = 0;  // only an accepted check-in resets it
     if (data.remaining >= 0) {
         hasTimeLimit = true;
         remainingSeconds = data.remaining;
@@ -560,7 +560,7 @@ function onCheckInAccepted(data) {
     if (reconnecting) endReconnect();
 }
 
-// A2: adds the play since the last tick, or since playing began, to
+// Adds the play since the last tick, or since playing began, to
 // unconfirmedMs. One call adds at most TICK_CREDIT_CAP_MS: time the page was
 // frozen is not play.
 function creditPlayingTime() {
@@ -569,7 +569,7 @@ function creditPlayingTime() {
     lastTickAt = now;
 }
 
-// R11, and R12 as amended (A2): the watchdog counts playing time not yet
+// The watchdog counts playing time not yet
 // confirmed by an accepted check-in. Pausing, playing, seeking or buffering
 // does not reset it, so they cannot buy a fresh 25 seconds during an outage.
 // Runs every second while playing.
@@ -609,7 +609,7 @@ function leaveFullscreen() {
     if (fallbackFullscreenActive) exitFallbackFullscreen();
 }
 
-// R12: pause under the "Connection lost" cover and keep checking in.
+// Pause under the "Connection lost" cover and keep checking in.
 function beginReconnect() {
     if (reconnecting || stopped) return;
     reconnecting = true;
@@ -621,7 +621,7 @@ function beginReconnect() {
     }
 }
 
-// R14: leave reconnecting before resuming, so the PLAYING it causes is allowed.
+// Leave reconnecting before resuming, so the PLAYING it causes is allowed.
 function endReconnect() {
     reconnecting = false;
     if (retryInterval) { clearInterval(retryInterval); retryInterval = null; }
@@ -629,7 +629,7 @@ function endReconnect() {
     if (player && player.playVideo) player.playVideo();
 }
 
-// R15: after this, no check-in is sent and late responses are ignored.
+// After this, no check-in is sent and late responses are ignored.
 function haltPlayback() {
     stopped = true;
     isPlaying = false;
@@ -642,7 +642,7 @@ function haltPlayback() {
     if (player && player.pauseVideo) player.pauseVideo();
 }
 
-// R9: logged out, video revoked, or profile switched in another tab.
+// Logged out, video revoked, or profile switched in another tab.
 function stopAndLeave(url) {
     if (stopped) return;
     haltPlayback();
@@ -697,7 +697,7 @@ function timesUp() {
     if (stopped) return;
     // One last check-in so the seconds since the previous one are credited
     // (the countdown can reach 0 between check-ins). Sent before haltPlayback()
-    // sets `stopped`; nothing is sent after it (R15).
+    // sets `stopped`; nothing is sent after it.
     if (isPlaying) beaconCheckIn('paused');
     haltPlayback();
     clearPlaybackPosition();
@@ -724,7 +724,7 @@ window.addEventListener('focus', function() {
 });
 document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'hidden') {
-        // R4: report the current state; do not pause the video.
+        // Report the current state; do not pause the video.
         savePlaybackPosition();
         beaconCheckIn(isPlaying && !pageHiding ? 'playing' : 'paused');
         return;
