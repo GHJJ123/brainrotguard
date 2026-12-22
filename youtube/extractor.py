@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Optional, Protocol, runtime_checkable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Optional, Protocol, runtime_checkable
 from urllib.parse import urlparse
 import yt_dlp
 
@@ -253,6 +254,33 @@ def _fetch_from_channel_page(channel_id: str, channel_name: str, max_results: in
         return []
 
 
+# Channel fetches have their own few threads. A reload asks for every allowed channel
+# at once, and in the shared default pool a child's search would wait behind them all.
+# There are only three because yt-dlp parses a lot, which one thread can do at a time and
+# which slows down the web pages. More threads help only where waiting for YouTube takes
+# most of a fetch.
+_CHANNEL_FETCH_THREADS = 3
+_channel_fetch_pool = ThreadPoolExecutor(
+    max_workers=_CHANNEL_FETCH_THREADS, thread_name_prefix="channel-fetch")
+
+
+async def _run_channel_fetch(fetch: Callable[[], list[dict]]) -> list[dict]:
+    """Run one channel fetch. Its time limit starts when a thread takes it, not while it waits for one."""
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+
+    def _run():
+        loop.call_soon_threadsafe(started.set)
+        return fetch()
+
+    future = loop.run_in_executor(_channel_fetch_pool, _run)
+    try:
+        await started.wait()
+        return await asyncio.wait_for(future, timeout=_YDL_TIMEOUT * 2)
+    finally:
+        future.cancel()  # if the reload was cancelled, do not leave the fetch in the queue
+
+
 async def fetch_channel_videos(channel_name: str, max_results: int = 10, channel_id: Optional[str] = None) -> list[dict]:
     """Fetch recent videos from a YouTube channel.
 
@@ -301,7 +329,7 @@ async def fetch_channel_videos(channel_name: str, max_results: int = 10, channel
             logger.error(f"Channel fetch failed for '{channel_name}': {e}")
             return []
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_fetch), timeout=_YDL_TIMEOUT * 2)
+        return await _run_channel_fetch(_fetch)
     except asyncio.TimeoutError:
         logger.error(f"Channel fetch timed out for '{channel_name}'")
         return []
@@ -349,7 +377,7 @@ async def fetch_channel_shorts(channel_name: str, max_results: int = 50, channel
     def _fetch():
         return _fetch_from_channel_shorts(channel_id, channel_name, max_results)
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_fetch), timeout=_YDL_TIMEOUT * 2)
+        return await _run_channel_fetch(_fetch)
     except asyncio.TimeoutError:
         logger.error(f"Channel shorts fetch timed out for '{channel_name}'")
         return []
